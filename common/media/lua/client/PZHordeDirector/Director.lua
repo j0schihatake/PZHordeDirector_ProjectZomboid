@@ -18,6 +18,11 @@ local function store()
     local state = md[KEY]
     state.squads = state.squads or {}
     state.infected = state.infected or {}
+    if state.siegeVersion ~= 1 then
+        -- Old saves have no source squad on infected houses. Do not rearm from old counts.
+        state.siegeVersion, state.infectionSeq, state.usedSiegeSeq = 1, 0, 0
+        state.siegeSquad, state.siegeMisses, state.attack = nil, 0, false
+    end
     return state
 end
 
@@ -238,7 +243,10 @@ local function infect(state, s, x, y, count)
     if not room then return false end
     local key = buildingKey(building, x, y)
     local first = not state.infected[key]
-    state.infected[key] = { x = x, y = y }
+    if first then
+        state.infectionSeq = state.infectionSeq + 1
+        state.infected[key] = { x = x, y = y, squad = s.id, seq = state.infectionSeq }
+    end
     spawnAt(x, y, count or 1, s.id)
     return first
 end
@@ -259,13 +267,47 @@ local function infectNearby(state, s, radius, count)
     return false
 end
 
-local function nearbyInfected(state, p, radius)
+local function nearbyInfected(state, p, radius, living)
     local n, r2 = 0, radius * radius
+    local px, py = p:getX(), p:getY()
+    local latest
     for _, point in pairs(state.infected) do
-        local dx, dy = point.x - p:getX(), point.y - p:getY()
-        if dx * dx + dy * dy <= r2 then n = n + 1 end
+        local dx, dy = point.x - px, point.y - py
+        if dx * dx + dy * dy <= r2 then
+            n = n + 1
+            if point.seq and point.seq > state.usedSiegeSeq and (living[point.squad] or 0) > 0
+                and (not latest or point.seq > latest.seq) then latest = point end
+        end
     end
-    return n
+    return n, latest
+end
+
+local function squadSquareLoaded(s)
+    return getCell():getGridSquare(math.floor(s.x), math.floor(s.y), math.floor(s.z or 0)) ~= nil
+end
+
+local function siegeStep(state, p, living, indexed)
+    if state.attack then
+        local squad = indexed[state.siegeSquad]
+        if not squad then
+            state.siegeMisses = 2
+        elseif (living[squad.id] or 0) > 0 or not squadSquareLoaded(squad) then
+            state.siegeMisses = 0
+        else
+            state.siegeMisses = state.siegeMisses + 1
+        end
+        if state.siegeMisses >= 2 then
+            state.attack, state.siegeSquad, state.siegeMisses = false, nil, 0
+            -- Houses infected during the same siege cannot immediately rearm it.
+            state.usedSiegeSeq = state.infectionSeq
+        end
+        return
+    end
+    local count, source = nearbyInfected(state, p, S.infectRadius(), living)
+    if source and count >= S.housesToInfect() then
+        state.attack, state.siegeSquad, state.siegeMisses = true, source.squad, 0
+        state.usedSiegeSeq = state.infectionSeq
+    end
 end
 
 local function chooseRoam(s, p)
@@ -288,27 +330,28 @@ local function tick()
     for i = count + 1, #state.squads do state.squads[i] = nil end
     local t = now()
 
+    local livingById, indexed = {}, {}
+    for _, squad in ipairs(state.squads) do
+        livingById[squad.id], indexed[squad.id] = alive(squad.id), squad
+    end
+
     -- If the squad that found an NPC is gone, release the global focus.
     if state.focusNpc then
         local dead = false
         pcall(function() dead = state.focusNpc:isDead() end)
-        local focusAlive = false
-        for _, s in ipairs(state.squads) do
-            if s.id == state.focusSquad and alive(s.id) > 0 then focusAlive = true end
-        end
+        local focusAlive = (livingById[state.focusSquad] or 0) > 0
         if dead or not focusAlive then
             state.focusNpc = nil
             state.focusSquad = nil
         end
     end
 
-    local nearHouses = nearbyInfected(state, p, S.infectRadius())
-    if nearHouses >= S.housesToInfect() then state.attack = true end
-    if state.attack and p:isDead() then state.attack = false end
+    siegeStep(state, p, livingById, indexed)
 
     for _, s in ipairs(state.squads) do
-        local living = alive(s.id)
-        if living == 0 and s.spawned > 0 then
+        local living = livingById[s.id]
+        local activeSource = state.attack and s.id == state.siegeSquad
+        if living == 0 and s.spawned > 0 and not activeSource then
             if S.edgeReset() then
                 s.x, s.y = edgePoint(p)
                 s.size = 1
@@ -319,6 +362,10 @@ local function tick()
             end
         end
 
+        if s.siegeMode and not state.attack then
+            s.siegeMode = nil
+            if s.mode == 'player' then s.mode = 'roam' end
+        end
         -- Detection. Without a detection a squad only searches and infects.
         local npc = nearestNpc(s)
         if npc and not state.focusNpc then
@@ -327,6 +374,7 @@ local function tick()
             s.mode = 'npc'
         end
         if state.attack then
+            s.siegeMode = true
             s.mode = 'player'
         elseif state.focusNpc then
             s.mode = 'npc'
@@ -354,7 +402,7 @@ local function tick()
 
         stepToward(s, s.targetX, s.targetY)
 
-        if t >= s.cooldown then
+        if t >= s.cooldown and not (activeSource and living == 0) then
             s.size = math.min(S.maxSize(), (s.size or 1) + 1)
             local wanted = math.min(S.maxSize(), s.size)
             local countSpawn = math.max(1, math.min(6, wanted - living))
